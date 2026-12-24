@@ -11,10 +11,10 @@ import httpx
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
-from langchain_openai import ChatOpenAI
 from openai import OpenAIError
 
 from agent import solve
+from check_model import make_model
 
 RUN_FILE = Path(".run.json")
 
@@ -165,20 +165,16 @@ def main():
     if args.limit is not None and (args.limit < 1 or args.submit):
         parser.error("--limit должен быть положительным и используется только при запуске")
 
-    load_dotenv()
-    url = os.getenv("CHALLENGE_URL", "http://localhost:8000").rstrip("/")
+    load_dotenv(".env")
+    url = os.getenv("CHALLENGE_URL", "").rstrip("/")
     key = os.getenv("CHALLENGE_KEY")
-    openai_url = "https://api.openai.com/v1"
-    model_url = os.getenv("LLM_BASE_URL", openai_url).rstrip("/")
-    official_openai = model_url == openai_url
-    model_name = os.getenv("LLM_MODEL") or ("gpt-6-luna" if official_openai else None)
-    model_key = os.getenv("LLM_API_KEY") or (
-        os.getenv("OPENAI_API_KEY") if official_openai else "local"
-    )
-    if not key:
-        parser.error("Укажите CHALLENGE_KEY в .env")
-    if not args.submit and (not model_name or not model_key):
-        parser.error("Укажите OPENAI_API_KEY или настройки своей модели в .env")
+    if not url or not key:
+        parser.error("Укажи CHALLENGE_URL и CHALLENGE_KEY в .env")
+    if not args.submit:
+        try:
+            model = make_model()
+        except ValueError as error:
+            parser.error(str(error))
 
     try:
         with httpx.Client(
@@ -193,14 +189,6 @@ def main():
                     parser.error("Сначала запустите прогон")
                 submit(client, run_id)
                 return
-            model = ChatOpenAI(
-                model=model_name,
-                base_url=model_url,
-                api_key=model_key,
-                timeout=120,
-                max_retries=0,
-                max_completion_tokens=512 if official_openai and model_name == "gpt-6-luna" else None,
-            )
             if not run_id:
                 student = {"full_name": input("ФИО: "), "group": input("Группа: ")}
                 run_id = client.post("/runs", json=student).raise_for_status().json()["id"]
@@ -217,7 +205,7 @@ def main():
             detail = ""
         parser.exit(1, f"Ошибка сервера челленджа HTTP {response.status_code}. {detail}\n")
     except (httpx.RequestError, OpenAIError) as error:
-        parser.exit(1, f"Ошибка соединения или модели ({type(error).__name__}). Проверьте .env.\n")
+        parser.exit(1, f"Ошибка соединения или модели ({type(error).__name__}). Проверьте .env и таймер активной задачи.\n")
 
 
 if __name__ == "__main__":
