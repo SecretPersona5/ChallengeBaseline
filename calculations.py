@@ -3,9 +3,14 @@
 import re
 from collections import Counter
 from collections.abc import Callable
-from datetime import date as calendar_date
+from datetime import datetime
 from math import prod
 from typing import NamedTuple
+
+FIRST_NAME = "only the relevant person's first name"
+SURNAME = "only the relevant person's surname"
+DATE = "the date YYYY-MM-DD or the original full date"
+DATE_FORMATS = ("%Y-%m-%d", "%d %B %Y", "%B %d, %Y", "%d %b %Y")
 
 
 class Operation(NamedTuple):
@@ -22,6 +27,22 @@ def year(text):
     if not re.fullmatch(r"[0-9]{4}", text):
         raise ValueError("Expected a four-digit year")
     return int(text)
+
+
+def parse_date(value):
+    for pattern in DATE_FORMATS:
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            continue
+    raise ValueError("Expected a complete calendar date")
+
+
+def nearest_palindrome(value):
+    target = year(value)
+    candidates = (int(f"{i}{str(i)[::-1]}") for i in range(10, 100))
+    # In a tie prefer the earlier year.
+    return min(candidates, key=lambda n: abs(n - target))
 
 
 def sum_prime_divisors(text):
@@ -41,9 +62,9 @@ def operation_for(question: str) -> Operation | None:
     q = question.lower()
     name = "only the requested name part, not a full name"
     if "first name" in q and not re.search(r"last name|surname", q):
-        name = "only the relevant person's first name"
+        name = FIRST_NAME
     elif "first name" not in q and re.search(r"last name|surname", q):
-        name = "only the relevant person's surname"
+        name = SURNAME
     elif "first name" not in q:
         name = "the full requested name of the place, institution or entity"
 
@@ -61,8 +82,12 @@ def operation_for(question: str) -> Operation | None:
 
     if "day of the week" in q:
         weekdays = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-        return Operation("weekday", "the date YYYY-MM-DD",
-                         lambda v: weekdays[calendar_date.fromisoformat(v).weekday()])
+        return Operation("weekday", DATE,
+                         lambda v: weekdays[parse_date(v).weekday()])
+    if "palindrom" in q and "year" in q:
+        return Operation("palindrome", "the original four-digit year", nearest_palindrome)
+    if "alphabetical order" in q and "nondecreasing" not in q:
+        return Operation("sort", name, lambda v: "".join(sorted(letters(v))))
     if "additional letters" in q or "fewer letters" in q:
         def difference(value):
             first, second = value.split("|")
@@ -141,12 +166,12 @@ def operation_for(question: str) -> Operation | None:
 
         def digit_sum(value):
             if date:
-                calendar_date.fromisoformat(value)
+                value = parse_date(value).isoformat()
             else:
                 year(value)
             return sum(int(c) for c in value if c.isdigit())
 
-        return Operation("digit_sum", "the date YYYY-MM-DD" if date else "the four-digit year", digit_sum)
+        return Operation("digit_sum", DATE if date else "the four-digit year", digit_sum)
     if "immediately preceded" in q or "one year before" in q:
         return Operation("previous_year", "the original four-digit year before subtraction",
                          lambda v: year(v) - 1)
