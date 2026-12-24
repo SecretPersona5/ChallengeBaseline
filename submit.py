@@ -115,7 +115,7 @@ def solved_count(run_id):
                for p in (Path("traces") / folder).glob("*.json"))
 
 
-def run(client, run_id, model, limit=None, target=None):
+def run(client, run_id, model, limit=None, target=None, *, skip_unresolved=False):
     if client.get(f"/runs/{run_id}").raise_for_status().json()["submitted_at"]:
         print("Прогон уже сдан. Для новой попытки добавьте --new.")
         return
@@ -130,9 +130,12 @@ def run(client, run_id, model, limit=None, target=None):
             return
         started = time.monotonic()
         messages, answer, operation = solve(model, make_tools(client, task), task["instruction"])
+        if not answer and skip_unresolved:
+            print(f"{task['task_id']}: нет ответа, отправляю пропуск как неверный ответ.", flush=True)
+            answer = "UNRESOLVED"
         if not answer:
             save_trace(run_id, task, messages, None, None, operation, time.monotonic() - started)
-            raise SystemExit("Нет ответа после лимита модели. Активная задача не сдана, проверь трейс и таймер.")
+            raise SystemExit("Агент не получил проверенный ответ. Задача не сдана. Для продолжения с пропусками используй --skip-unresolved.")
         success = None
         try:
             score = (
@@ -154,10 +157,28 @@ def run(client, run_id, model, limit=None, target=None):
     print("Прогон сохранён. Запустите скрипт без --limit, чтобы продолжить.")
 
 
+def student_field(value, label, option):
+    try:
+        if value is None:
+            value = input(f"{label}: ")
+        value = value.strip()
+        # stdin и argv могут сохранять повреждённые байты через surrogateescape.
+        value.encode("utf-8")
+    except (UnicodeError, EOFError):
+        raise SystemExit(f"Не удалось прочитать {label}. Укажи {option} при запуске.") from None
+    if not value or "\ufffd" in value:
+        raise SystemExit(f"Проверь поле «{label}» или передай его через {option}.")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description="Запуск и сдача агента")
+    parser.add_argument("--full-name", help="ФИО для нового прогона")
+    parser.add_argument("--group", help="Группа для нового прогона")
     parser.add_argument("--limit", type=int, help="Сколько задач выполнить за этот запуск")
     parser.add_argument("--target", type=int, choices=range(27, 101), metavar="27..100", help="Сдать после указанного числа верных ответов")
+    parser.add_argument("--skip-unresolved", action="store_true",
+                        help="Отправлять UNRESOLVED при отсутствии ответа, расходуя попытку, и продолжать")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--new", action="store_true", help="Начать новый прогон")
     actions.add_argument("--submit", action="store_true", help="Сдать текущий прогон")
@@ -190,13 +211,16 @@ def main():
                 submit(client, run_id)
                 return
             if not run_id:
-                student = {"full_name": input("ФИО: "), "group": input("Группа: ")}
+                student = {
+                    "full_name": student_field(args.full_name, "ФИО", "--full-name"),
+                    "group": student_field(args.group, "Группа", "--group"),
+                }
                 run_id = client.post("/runs", json=student).raise_for_status().json()["id"]
                 temporary = RUN_FILE.with_suffix(".tmp")
                 temporary.write_text(json.dumps({"url": url, "id": run_id}))
                 temporary.replace(RUN_FILE)
             print("Прогон сохранён в .run.json", flush=True)
-            run(client, run_id, model, args.limit, args.target)
+            run(client, run_id, model, args.limit, args.target, skip_unresolved=args.skip_unresolved)
     except httpx.HTTPStatusError as error:
         response = error.response
         try:
