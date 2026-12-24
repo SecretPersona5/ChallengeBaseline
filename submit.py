@@ -8,12 +8,11 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 from openai import OpenAIError
 
-from agent import build_agent
+from agent import solve
 
 RUN_FILE = Path(".run.json")
 
@@ -64,13 +63,9 @@ def run(client, run_id, model, limit=None):
         if task["done"]:
             submit(client, run_id)
             return
-        agent = build_agent(model, make_tools(client, task))
-        result = agent.invoke(
-            {"messages": [{"role": "user", "content": task["instruction"]}]},
-            config={"recursion_limit": 50},
-        )
-        last = result["messages"][-1]
-        answer = last.text.strip() if isinstance(last, AIMessage) and not last.tool_calls else None
+        _, answer, _ = solve(model, make_tools(client, task), task["instruction"])
+        if not answer:
+            raise SystemExit("Нет ответа после лимита модели. Активная задача не сдана.")
         score = (
             client.post(f"/sessions/{task['session_id']}/finish", json={"answer": answer})
             .raise_for_status()
