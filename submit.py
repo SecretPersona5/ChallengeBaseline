@@ -1,6 +1,7 @@
 """Готовый клиент челленджа. Агент настраивается в agent.py."""
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 from openai import OpenAIError
@@ -15,6 +17,60 @@ from openai import OpenAIError
 from agent import solve
 
 RUN_FILE = Path(".run.json")
+
+
+def trace_steps(messages):
+    steps = []
+    by_id = {}
+    for message in messages:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                step = {"tool": call["name"], "arguments": call["args"]}
+                steps.append(step)
+                by_id[call["id"]] = step
+        elif isinstance(message, ToolMessage):
+            # Параллельные вызовы могут завершиться в другом порядке.
+            step = by_id.get(message.tool_call_id)
+            if step is None:
+                step = {"tool": message.name}
+                steps.append(step)
+            result = message.content
+            # LangChain превращает ответы-объекты в строки JSON.
+            if isinstance(result, str) and result.lstrip().startswith(("{", "[")):
+                try:
+                    result = json.loads(result)
+                except json.JSONDecodeError:
+                    pass
+            step["result"] = result
+            if message.status == "error":
+                step["error"] = True
+    return steps
+
+
+def save_trace(run_id, task, messages, answer, success, operation, elapsed):
+    # Имя папки стабильно при продолжении прогона и не раскрывает его ID.
+    folder = hashlib.sha256(str(run_id).encode()).hexdigest()[:12]
+    path = Path("traces") / folder / f"{Path(str(task['task_id'])).name}.json"
+    try:
+        trace = {
+            "task_id": task["task_id"],
+            "instruction": task["instruction"],
+            "steps": trace_steps(messages),
+            "operation": operation,
+            "model_calls": sum(isinstance(m, AIMessage) for m in messages),
+            "elapsed_seconds": round(elapsed, 2),
+            "raw_final": messages[-1].text if messages and isinstance(messages[-1], AIMessage) else None,
+            "answer": answer,
+            "success": success,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    except (OSError, TypeError, ValueError) as error:
+        print(f"Не удалось сохранить трейс {path} ({type(error).__name__}).", flush=True)
+    else:
+        print(f"Трейс: {path}", flush=True)
 
 
 def make_tools(client, task):
@@ -53,32 +109,55 @@ def submit(client, run_id):
     print("Прогон сдан. Рейтинг:", client.base_url)
 
 
-def run(client, run_id, model, limit=None):
+def solved_count(run_id):
+    folder = hashlib.sha256(str(run_id).encode()).hexdigest()[:12]
+    return sum(json.loads(p.read_text(encoding="utf-8")).get("success") is True
+               for p in (Path("traces") / folder).glob("*.json"))
+
+
+def run(client, run_id, model, limit=None, target=None):
     if client.get(f"/runs/{run_id}").raise_for_status().json()["submitted_at"]:
         print("Прогон уже сдан. Для новой попытки добавьте --new.")
         return
     completed = 0
+    if target and solved_count(run_id) >= target:
+        submit(client, run_id)
+        return
     while limit is None or completed < limit:
         task = next_task(client, run_id)
         if task["done"]:
             submit(client, run_id)
             return
-        _, answer, _ = solve(model, make_tools(client, task), task["instruction"])
+        started = time.monotonic()
+        messages, answer, operation = solve(model, make_tools(client, task), task["instruction"])
         if not answer:
-            raise SystemExit("Нет ответа после лимита модели. Активная задача не сдана.")
-        score = (
-            client.post(f"/sessions/{task['session_id']}/finish", json={"answer": answer})
-            .raise_for_status()
-            .json()
-        )
+            save_trace(run_id, task, messages, None, None, operation, time.monotonic() - started)
+            raise SystemExit("Нет ответа после лимита модели. Активная задача не сдана, проверь трейс и таймер.")
+        success = None
+        try:
+            score = (
+                client.post(f"/sessions/{task['session_id']}/finish", json={"answer": answer})
+                .raise_for_status()
+                .json()
+            )
+            success = score["success"]
+        finally:
+            save_trace(run_id, task, messages, answer, success, operation, time.monotonic() - started)
         completed += 1
-        print(f"{task['task_id']}: {'решена' if score['success'] else 'не решена'}", flush=True)
+        print(f"{task['task_id']}: {'решена' if success else 'не решена'}", flush=True)
+        if target:
+            solved = solved_count(run_id)
+            print(f"Верных ответов {solved} из {target} необходимых", flush=True)
+            if solved >= target:
+                submit(client, run_id)
+                return
     print("Прогон сохранён. Запустите скрипт без --limit, чтобы продолжить.")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Запуск и сдача агента")
     parser.add_argument("--limit", type=int, help="Сколько задач выполнить за этот запуск")
+    parser.add_argument("--target", type=int, choices=range(27, 101), metavar="27..100", help="Сдать после указанного числа верных ответов")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--new", action="store_true", help="Начать новый прогон")
     actions.add_argument("--submit", action="store_true", help="Сдать текущий прогон")
@@ -128,8 +207,8 @@ def main():
                 temporary = RUN_FILE.with_suffix(".tmp")
                 temporary.write_text(json.dumps({"url": url, "id": run_id}))
                 temporary.replace(RUN_FILE)
-            print("Прогон:", run_id, flush=True)
-            run(client, run_id, model, args.limit)
+            print("Прогон сохранён в .run.json", flush=True)
+            run(client, run_id, model, args.limit, args.target)
     except httpx.HTTPStatusError as error:
         response = error.response
         try:

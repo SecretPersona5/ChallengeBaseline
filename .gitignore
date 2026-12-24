@@ -1,5 +1,6 @@
 .env
 .run.*
+traces/
 .venv/
 __pycache__/
 .pytest_cache/
